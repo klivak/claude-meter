@@ -825,6 +825,15 @@ unsafe extern "system" fn main_wnd_proc(
             PostQuitMessage(0);
             LRESULT(0)
         }
+        // The shell rebuilt the taskbar (explorer.exe restarted) and dropped the tray icon.
+        _ if msg != 0 && msg == crate::tray::taskbar_created_message() => {
+            if let Some(state) = APP_STATE.as_mut() {
+                if let Some(tray) = &state.tray {
+                    tray.readd();
+                }
+            }
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Tray icon comes back after Explorer restarts** — when explorer.exe crashed or was restarted, Windows removed the icon and ClaudeMeter kept running without one. The app now re-adds it, with the last icon and tooltip, on the `TaskbarCreated` message.
+
 
 ## [6.2.0] - 2026-11-22
 

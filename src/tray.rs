@@ -1,5 +1,6 @@
 use crate::providers::claude::UsageResponse;
 use crate::ui::colors::ColorRef;
+use std::sync::atomic::{AtomicU32, Ordering};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
@@ -11,6 +12,7 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW,
 };
+use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, GetSystemMetrics, LoadIconW, LoadImageW, HICON, ICONINFO,
     IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, SM_CXSMICON, WM_USER,
@@ -19,6 +21,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 // Tray callback message
 pub const WM_TRAY_ICON: u32 = WM_USER + 1;
 pub const TRAY_ID: u32 = 1;
+
+/// Id of the `TaskbarCreated` window message, 0 until the tray icon is created.
+///
+/// The shell broadcasts it whenever it rebuilds the taskbar (for example after
+/// explorer.exe crashes or is restarted) and drops every notification icon, so
+/// the main window must add its icon again when it arrives.
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+
+/// The registered `TaskbarCreated` message id, or 0 if it is not registered yet.
+pub fn taskbar_created_message() -> u32 {
+    TASKBAR_CREATED_MSG.load(Ordering::Relaxed)
+}
 
 // Context menu command IDs
 pub const IDM_REFRESH: u32 = 1001;
@@ -77,6 +91,9 @@ pub struct TrayIcon {
     icon_red: HICON,
     icon_gray: HICON,
     dynamic_icon: Option<HICON>,
+    /// Icon and tooltip last shown, so the icon can be restored as it was.
+    current_icon: HICON,
+    current_tip: Vec<u16>,
 }
 
 // Resource IDs for embedded tray icons (must match build.rs)
@@ -780,21 +797,37 @@ impl TrayIcon {
             icon_red,
             icon_gray,
             dynamic_icon: None,
+            current_icon: icon_gray,
+            current_tip: "ClaudeMeter"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect(),
         };
+
+        let msg = unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) };
+        TASKBAR_CREATED_MSG.store(msg, Ordering::Relaxed);
 
         tray.add_to_tray()?;
         Ok(tray)
     }
 
+    /// Re-create the tray icon after the shell rebuilt the taskbar.
+    ///
+    /// Called on `TaskbarCreated`. The icon is added again with the icon and
+    /// tooltip that were last shown.
+    pub fn readd(&self) {
+        if let Err(e) = self.add_to_tray() {
+            log::warn!("Failed to re-add tray icon after taskbar restart: {e}");
+        }
+    }
+
     fn add_to_tray(&self) -> Result<(), String> {
         let mut nid = self.make_nid();
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        nid.hIcon = self.icon_gray;
+        nid.hIcon = self.current_icon;
         nid.uCallbackMessage = WM_TRAY_ICON;
-        let tip = "ClaudeMeter";
-        let tip_wide: Vec<u16> = tip.encode_utf16().chain(std::iter::once(0)).collect();
-        let copy_len = tip_wide.len().min(127);
-        nid.szTip[..copy_len].copy_from_slice(&tip_wide[..copy_len]);
+        let copy_len = self.current_tip.len().min(127);
+        nid.szTip[..copy_len].copy_from_slice(&self.current_tip[..copy_len]);
 
         unsafe {
             Shell_NotifyIconW(NIM_ADD, &nid)
@@ -908,6 +941,8 @@ impl TrayIcon {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
         self.current_color = color;
+        self.current_icon = icon;
+        self.current_tip = tip_wide;
     }
 
     fn fallback_icon(&self, color: TrayIconColor) -> HICON {
