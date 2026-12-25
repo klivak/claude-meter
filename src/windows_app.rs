@@ -57,6 +57,12 @@ const TIMER_FADE: usize = 4;
 const TIMER_SLIDE: usize = 5;
 const TIMER_CONFIG: usize = 6;
 const TIMER_WAKE_RETRY: usize = 7;
+const TIMER_TRAY_RETRY: usize = 8;
+
+/// Retry interval and attempt cap for adding the tray icon when the first add fails (at logon the taskbar may not be ready yet). `TaskbarCreated` also re-adds it once the shell is up, this covers a shell that is up but slow to answer.
+const TRAY_RETRY_INTERVAL_MS: u32 = 5000;
+const TRAY_RETRY_MAX_ATTEMPTS: u32 = 24;
+static TRAY_RETRY_ATTEMPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const ANIM_INTERVAL_MS: u32 = 16; // ~60fps
 const CONFIG_CHECK_INTERVAL_MS: u32 = 5_000; // 5 seconds
 const BLINK_INTERVAL_MS: u32 = 500;
@@ -319,11 +325,20 @@ unsafe fn run_message_loop(exe_dir: std::path::PathBuf, config_mgr: ConfigManage
         pending_update: None,
     });
 
-    // Create tray icon
+    // Create tray icon. TaskbarCreated is registered first so a failed add can still recover when the shell comes up.
+    crate::tray::register_taskbar_created(main_hwnd);
     if let Some(state) = APP_STATE.as_mut() {
         match TrayIcon::new(main_hwnd) {
             Ok(tray) => state.tray = Some(tray),
-            Err(e) => log::error!("Failed to create tray icon: {e}"),
+            Err(e) => {
+                log::error!("Failed to create tray icon: {e}");
+                windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                    main_hwnd,
+                    TIMER_TRAY_RETRY,
+                    TRAY_RETRY_INTERVAL_MS,
+                    None,
+                );
+            }
         }
 
         // Startup notification (balloon tip from tray icon)
@@ -627,6 +642,13 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                     }
                 }
+            } else if wparam.0 == TIMER_TRAY_RETRY {
+                let attempt =
+                    TRAY_RETRY_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if ensure_tray_icon(hwnd) || attempt >= TRAY_RETRY_MAX_ATTEMPTS {
+                    let _ =
+                        windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, TIMER_TRAY_RETRY);
+                }
             } else if wparam.0 == TIMER_WAKE_RETRY {
                 // Progressive retry after sleep/wake: 2s, 5s, 15s, 30s
                 const WAKE_RETRY_DELAYS: [u32; 4] = [2000, 5000, 15000, 30000];
@@ -826,11 +848,18 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         // The shell rebuilt the taskbar (explorer.exe restarted) and dropped the tray icon.
-        _ if msg != 0 && msg == crate::tray::taskbar_created_message() => {
-            if let Some(state) = APP_STATE.as_mut() {
-                if let Some(tray) = &state.tray {
-                    tray.readd();
-                }
+        _ if crate::tray::is_taskbar_created(msg) => {
+            let restored = if let Some(tray) = APP_STATE.as_ref().and_then(|s| s.tray.as_ref()) {
+                tray.readd();
+                // Redraw from live state: the icon size may have changed with the new taskbar (DPI).
+                refresh_tray_icon();
+                true
+            } else {
+                // The first add failed (e.g. at logon before the taskbar existed): create it now.
+                ensure_tray_icon(hwnd)
+            };
+            if restored {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, TIMER_TRAY_RETRY);
             }
             LRESULT(0)
         }
@@ -2213,6 +2242,46 @@ unsafe fn handle_menu_command(hwnd: HWND, cmd: u32) {
             PostQuitMessage(0);
         }
         _ => {}
+    }
+}
+
+/// Create the tray icon if it does not exist yet. Returns true when an icon exists afterwards.
+unsafe fn ensure_tray_icon(hwnd: HWND) -> bool {
+    let Some(state) = APP_STATE.as_mut() else {
+        return false;
+    };
+    if state.tray.is_some() {
+        return true;
+    }
+    match TrayIcon::new(hwnd) {
+        Ok(tray) => {
+            log::info!("Tray icon added after an earlier failure");
+            state.tray = Some(tray);
+            refresh_tray_icon();
+            true
+        }
+        Err(e) => {
+            log::debug!("Tray icon still unavailable: {e}");
+            false
+        }
+    }
+}
+
+/// Redraw the tray icon and tooltip from the current usage data.
+unsafe fn refresh_tray_icon() {
+    let Some(state) = APP_STATE.as_mut() else {
+        return;
+    };
+    let tooltip = build_tooltip(
+        &state.usage,
+        state.config_mgr.config.show_chatgpt_section,
+        &state.last_error,
+        &state.last_updated,
+    );
+    let stale = crate::tray::is_stale(&state.last_error, &state.last_updated);
+    let style = state.config_mgr.config.tray_icon_style.clone();
+    if let Some(tray) = &mut state.tray {
+        tray.update(&state.usage, &tooltip, &style, stale);
     }
 }
 
