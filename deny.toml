@@ -1,0 +1,7 @@
+# cargo-deny configuration (CI runs `cargo deny check advisories sources`).
+
+[advisories]
+ignore = [
+    # chrono is flagged as unmaintained (no security issue). ClaudeMeter only uses it to parse RFC 3339 reset times and format local timestamps; replacing it is tracked in TODO.md.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no known vulnerability; migration tracked in TODO.md" },
+]

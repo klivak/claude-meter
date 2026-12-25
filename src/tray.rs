@@ -12,7 +12,9 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW,
 };
-use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    ChangeWindowMessageFilterEx, RegisterWindowMessageW, MSGFLT_ALLOW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, GetSystemMetrics, LoadIconW, LoadImageW, HICON, ICONINFO,
     IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, SM_CXSMICON, WM_USER,
@@ -22,16 +24,34 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const WM_TRAY_ICON: u32 = WM_USER + 1;
 pub const TRAY_ID: u32 = 1;
 
-/// Id of the `TaskbarCreated` window message, 0 until the tray icon is created.
+/// Id of the `TaskbarCreated` window message, 0 until [`register_taskbar_created`] runs.
 ///
-/// The shell broadcasts it whenever it rebuilds the taskbar (for example after
-/// explorer.exe crashes or is restarted) and drops every notification icon, so
-/// the main window must add its icon again when it arrives.
+/// The shell broadcasts it whenever it rebuilds the taskbar (for example after explorer.exe crashes or is restarted) and drops every notification icon, so the main window must add its icon again when it arrives.
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
-/// The registered `TaskbarCreated` message id, or 0 if it is not registered yet.
-pub fn taskbar_created_message() -> u32 {
-    TASKBAR_CREATED_MSG.load(Ordering::Relaxed)
+/// Register the `TaskbarCreated` message for `hwnd`.
+///
+/// Called once at startup, before the first tray icon is added, so the message is known even when that first add fails (for example at logon, before the taskbar exists). The message filter lets it through when ClaudeMeter runs elevated and Explorer does not (UIPI would drop it otherwise).
+pub fn register_taskbar_created(hwnd: HWND) {
+    let msg = unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) };
+    if msg == 0 {
+        log::warn!("RegisterWindowMessageW(TaskbarCreated) failed");
+        return;
+    }
+    if let Err(e) = unsafe { ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None) } {
+        log::debug!("ChangeWindowMessageFilterEx(TaskbarCreated) failed: {e}");
+    }
+    TASKBAR_CREATED_MSG.store(msg, Ordering::Relaxed);
+}
+
+/// True if `msg` is the registered `TaskbarCreated` message.
+pub fn is_taskbar_created(msg: u32) -> bool {
+    is_registered_message(msg, TASKBAR_CREATED_MSG.load(Ordering::Relaxed))
+}
+
+/// `registered` is 0 until registration ran; 0 is also `WM_NULL`, which must never match.
+fn is_registered_message(msg: u32, registered: u32) -> bool {
+    registered != 0 && msg == registered
 }
 
 // Context menu command IDs
@@ -798,14 +818,8 @@ impl TrayIcon {
             icon_gray,
             dynamic_icon: None,
             current_icon: icon_gray,
-            current_tip: "ClaudeMeter"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect(),
+            current_tip: "ClaudeMeter".encode_utf16().collect(),
         };
-
-        let msg = unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) };
-        TASKBAR_CREATED_MSG.store(msg, Ordering::Relaxed);
 
         tray.add_to_tray()?;
         Ok(tray)
@@ -813,21 +827,22 @@ impl TrayIcon {
 
     /// Re-create the tray icon after the shell rebuilt the taskbar.
     ///
-    /// Called on `TaskbarCreated`. The icon is added again with the icon and
-    /// tooltip that were last shown.
+    /// Called on `TaskbarCreated`. The icon is added again with the icon and tooltip that were last shown. If the shell still has the icon (the message is also sent on some display changes), `NIM_ADD` fails and the existing icon is refreshed with `NIM_MODIFY` instead.
     pub fn readd(&self) {
-        if let Err(e) = self.add_to_tray() {
-            log::warn!("Failed to re-add tray icon after taskbar restart: {e}");
+        let Err(add_err) = self.add_to_tray() else {
+            return;
+        };
+        let mut nid = self.make_nid_with_state();
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        let modified = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool();
+        if !modified {
+            log::warn!("Failed to re-add tray icon after taskbar restart: {add_err}");
         }
     }
 
     fn add_to_tray(&self) -> Result<(), String> {
-        let mut nid = self.make_nid();
+        let mut nid = self.make_nid_with_state();
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        nid.hIcon = self.current_icon;
-        nid.uCallbackMessage = WM_TRAY_ICON;
-        let copy_len = self.current_tip.len().min(127);
-        nid.szTip[..copy_len].copy_from_slice(&self.current_tip[..copy_len]);
 
         unsafe {
             Shell_NotifyIconW(NIM_ADD, &nid)
@@ -931,11 +946,9 @@ impl TrayIcon {
         nid.uFlags = NIF_ICON | NIF_TIP;
         nid.hIcon = icon;
 
-        // Truncate tooltip to 127 chars (Win32 limit is 128 with null)
-        let truncated: String = tooltip.chars().take(127).collect();
-        let tip_wide: Vec<u16> = truncated.encode_utf16().chain(std::iter::once(0)).collect();
-        let copy_len = tip_wide.len().min(127);
-        nid.szTip[..copy_len].copy_from_slice(&tip_wide[..copy_len]);
+        // szTip holds 127 UTF-16 units plus the terminating null.
+        let tip_wide: Vec<u16> = tooltip.encode_utf16().collect();
+        copy_tip(&mut nid.szTip, &tip_wide);
 
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -960,19 +973,26 @@ impl TrayIcon {
         nid.uFlags = NIF_INFO;
         nid.dwInfoFlags = NIIF_INFO;
 
-        let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        let copy_len = title_wide.len().min(63);
-        nid.szInfoTitle[..copy_len].copy_from_slice(&title_wide[..copy_len]);
+        let title_wide: Vec<u16> = title.encode_utf16().collect();
+        copy_tip(&mut nid.szInfoTitle, &title_wide);
 
-        let body_wide: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
-        let copy_len = body_wide.len().min(255);
-        nid.szInfo[..copy_len].copy_from_slice(&body_wide[..copy_len]);
+        let body_wide: Vec<u16> = body.encode_utf16().collect();
+        copy_tip(&mut nid.szInfo, &body_wide);
 
         unsafe {
             if !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
                 log::warn!("Failed to show Windows balloon notification");
             }
         }
+    }
+
+    /// A `NOTIFYICONDATAW` carrying the callback message, last icon and last tooltip.
+    fn make_nid_with_state(&self) -> NOTIFYICONDATAW {
+        let mut nid = self.make_nid();
+        nid.hIcon = self.current_icon;
+        nid.uCallbackMessage = WM_TRAY_ICON;
+        copy_tip(&mut nid.szTip, &self.current_tip);
+        nid
     }
 
     fn make_nid(&self) -> NOTIFYICONDATAW {
@@ -1085,6 +1105,22 @@ pub fn build_tooltip_full(
     lines.join("\n")
 }
 
+/// Copy UTF-16 text into a fixed Win32 buffer (`szTip`, `szInfo`, ...).
+///
+/// Leaves room for the terminating null, zero-fills the rest, and never splits a surrogate pair, so a tooltip that ends in an emoji or a CJK extension character is cut before it instead of showing a broken glyph. A null inside `src` ends the copy.
+fn copy_tip(dst: &mut [u16], src: &[u16]) {
+    if dst.is_empty() {
+        return;
+    }
+    let src = src.split(|&c| c == 0).next().unwrap_or(&[]);
+    let mut len = src.len().min(dst.len() - 1);
+    if len < src.len() && len > 0 && (0xD800..0xDC00).contains(&src[len - 1]) {
+        len -= 1;
+    }
+    dst[..len].copy_from_slice(&src[..len]);
+    dst[len..].fill(0);
+}
+
 /// Build the tray tooltip string (truncated to 127 chars for Win32 szTip limit).
 pub fn build_tooltip(
     usage: &Option<UsageResponse>,
@@ -1161,4 +1197,68 @@ pub fn build_tooltip(
 
     let result = lines.join("\n");
     result.chars().take(127).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn copy_tip_fits_short_text_and_zero_fills() {
+        let mut buf = [0xFFFFu16; 8];
+        copy_tip(&mut buf, &wide("abc"));
+        assert_eq!(&buf[..4], &wide("abc\0")[..]);
+        assert!(buf[3..].iter().all(|&c| c == 0));
+    }
+
+    #[test]
+    fn copy_tip_truncates_and_keeps_null_terminator() {
+        let mut buf = [0u16; 128];
+        let long = "x".repeat(300);
+        copy_tip(&mut buf, &wide(&long));
+        assert!(buf[..127].iter().all(|&c| c == u16::from(b'x')));
+        assert_eq!(buf[127], 0);
+    }
+
+    #[test]
+    fn copy_tip_never_splits_a_surrogate_pair() {
+        // 5 units of room: "abc" + the emoji (2 units) would need 5 + null.
+        let mut buf = [0u16; 5];
+        copy_tip(&mut buf, &wide("abc\u{1F525}"));
+        assert_eq!(&buf, &[97, 98, 99, 0, 0]);
+
+        // With room for the whole pair it is kept intact.
+        let mut buf = [0u16; 6];
+        copy_tip(&mut buf, &wide("abc\u{1F525}"));
+        assert_eq!(String::from_utf16(&buf[..5]).unwrap(), "abc\u{1F525}");
+        assert_eq!(buf[5], 0);
+    }
+
+    #[test]
+    fn copy_tip_stops_at_embedded_null_and_handles_empty() {
+        let mut buf = [0xFFFFu16; 8];
+        copy_tip(&mut buf, &wide("ab\0cd"));
+        assert_eq!(&buf[..3], &wide("ab\0")[..]);
+        assert!(buf[2..].iter().all(|&c| c == 0));
+
+        let mut buf = [0xFFFFu16; 4];
+        copy_tip(&mut buf, &[]);
+        assert!(buf.iter().all(|&c| c == 0));
+
+        let mut empty: [u16; 0] = [];
+        copy_tip(&mut empty, &wide("abc"));
+    }
+
+    #[test]
+    fn taskbar_created_matching_ignores_unregistered_and_wm_null() {
+        assert!(!is_registered_message(0, 0));
+        assert!(!is_registered_message(0xC123, 0));
+        assert!(!is_registered_message(0, 0xC123));
+        assert!(!is_registered_message(0xC124, 0xC123));
+        assert!(is_registered_message(0xC123, 0xC123));
+    }
 }

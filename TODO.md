@@ -53,6 +53,8 @@ exists to reference/port later.
 
 ## Possible improvements / ideas
 
+- [ ] **Replace `chrono`** — RUSTSEC-2026-0543 marks it unmaintained (no vulnerability). It is ignored in `deny.toml` for now. Candidates: `jiff` or `time`. Used in `db.rs`, `pace.rs`, `providers/*`, `ui/render.rs`, `windows_app.rs`, `macos_app.rs`, `i18n/mod.rs`; remove the `deny.toml` ignore when done.
+
 - [ ] **Status-page URLs in config** — currently hardcoded
   (`status.openai.com`, `status.claude.com`, `claude.ai/settings/usage`). Make
   them configurable like `chatgpt_usage_url`.

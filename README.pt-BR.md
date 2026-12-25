@@ -1,6 +1,6 @@
 # ⚡ ClaudeMeter
 
-> [English](README.md) · [Español](README.es.md) · **Português** · [Deutsch](README.de.md) · [Français](README.fr.md)
+> [English](README.md) · [Español](README.es.md) · **Português** · [Deutsch](README.de.md) · [Français](README.fr.md) · [Italiano](README.it.md) · [Українська](README.uk.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [简体中文](README.zh-CN.md)
 
 **Monitor de uso do Claude AI em tempo real para Windows e macOS.** Acompanhe os limites da assinatura pela bandeja do sistema ou barra de menus.
 

@@ -146,7 +146,7 @@ pub fn strings() -> HashMap<&'static str, &'static str> {
     m.insert("Ring", "\u{5706}\u{73af}");
     m.insert("Bar", "\u{6761}\u{5f62}");
     m.insert("Pie", "饼图");
-    m.insert("Dashboard layout", "仪表板布局");
+    m.insert("Dashboard layout", "仪表盘布局");
     m.insert("Minimal", "最小");
     m.insert("Standard", "标准");
     m.insert("Detailed", "详细");

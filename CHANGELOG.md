@@ -7,8 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.2.1] - 2026-12-25
+
 ### Fixed
-- **Tray icon comes back after Explorer restarts** — when explorer.exe crashed or was restarted, Windows removed the icon and ClaudeMeter kept running without one. The app now re-adds it, with the last icon and tooltip, on the `TaskbarCreated` message.
+- **Tray icon comes back after Explorer restarts** — when explorer.exe crashed or was restarted, Windows removed the icon and ClaudeMeter kept running without one. The app now re-adds it, with the last icon and tooltip, on the `TaskbarCreated` message, then redraws it from live data at the current icon size (thanks @araece, #7).
+- **Tray icon appears even if the taskbar was not ready at startup** — with auto-start at logon the first add could fail and the app ran with no icon. It now retries every 5 s for up to 2 minutes and also creates the icon when the taskbar reports it is ready.
+- **Tray icon also recovers when ClaudeMeter runs as administrator** — the `TaskbarCreated` message is let through the UIPI filter, so an elevated instance gets it too.
+- **Tooltips and notifications never end in a broken character** — long text is cut on a UTF-16 boundary instead of in the middle of an emoji or other surrogate pair.
+
+### Changed
+- **Dependencies updated** — `serde_json` 1.0.157, `url` 2.5.9, `chrono` 0.4.46, `tokio` 1.55 and others; clears the RustSec advisories that failed the weekly security audit. `chrono` is now flagged as unmaintained (no vulnerability); it is ignored in the new `deny.toml` until it is replaced.
+- **README in five more languages** — Italian, Ukrainian, Japanese, Korean and Simplified Chinese, linked from every README.
+- **Chinese UI** — "Dashboard layout" now uses the same word for dashboard (仪表盘) as the rest of the app.
 
 
 ## [6.2.0] - 2026-11-22
